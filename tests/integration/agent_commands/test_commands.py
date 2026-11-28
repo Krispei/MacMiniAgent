@@ -1,7 +1,7 @@
 from commands.run_command import RunCommand
 import pytest
 
-command_tool = RunCommand("agent-scratch", 1000)
+command_tool = RunCommand(workspace_path="", sandbox="shell-agent-scratch", max_output_chars=1000)
 
 def test_hello_world():
 
@@ -42,3 +42,25 @@ def test_addition():
     assert out["stdout"] == "4\n"
     assert out["stderr"] == ""
     assert out["timed_out"] == False
+
+def test_invalid_command():
+
+    out = command_tool.run_command(["invalid_command", "Hello"], 2)
+
+    assert out['success'] == False
+    assert out['exit_code'] is None
+    assert out['stdout'] == ""
+    assert out['stderr'][:16] == "Invalid command."
+    assert out['timed_out'] == False
+
+def test_missing_sandbox():
+
+    invalid_sandbox = RunCommand(workspace_path="", sandbox="invalid-sandbox", max_output_chars=1000)
+
+    out = invalid_sandbox.run_command(["python", "-c", "print('hi')"], 4)
+
+    assert out['success'] == False
+    assert out['exit_code'] == 125
+    assert out["stdout"] == ""
+    assert "error: sandbox 'invalid-sandbox' not found" in out["stderr"]
+    assert out['timed_out'] == False

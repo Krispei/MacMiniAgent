@@ -3,12 +3,12 @@ from pathlib import Path
 import time
 
 class RunCommand():
-    def __init__(self, workspace_path: str, max_output_chars: int = 1000):
+    def __init__(self, workspace_path: str, sandbox: str, max_output_chars: int = 1000):
 
         #Workspace must exist
         self.WORKSPACE = Path.home() / workspace_path
-        print(self.WORKSPACE)
         self.MAX_OUTPUT_CHARS = max_output_chars
+        self.sandbox = sandbox
 
     def run_command(self, argv: list[str], timeout: int=5) -> dict:
         """Executes python command in docker container
@@ -55,10 +55,9 @@ class RunCommand():
                 "timed_out": False
             }
 
-
         valid_commands = {"python", "python3", "pytest"}
-        
-        if not argv or argv[0] not in valid_commands:
+        print(argv[0])
+        if (not argv) or argv[0] not in valid_commands:
             return {
                 "success": False,
                 "exit_code": None,
@@ -73,7 +72,7 @@ class RunCommand():
         outer_limit = startup_duration + timeout + grace_period + reporting
 
         command = [
-            "sbx", "exec", "shell-agent-scratch",
+            "sbx", "exec", self.sandbox,
             "timeout", "--kill-after", str(grace_period), str(timeout),
             *argv
         ]
