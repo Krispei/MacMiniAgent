@@ -2,9 +2,68 @@ import inspect
 import asyncio
 from logger import logger
 
+_JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean", list: "array", dict: "object"}
+
+
+def _parse_docstring(doc: str) -> tuple[str, dict]:
+    """Splits a Google-style docstring into (description, {arg: description})."""
+
+    lines = inspect.cleandoc(doc or "").splitlines()
+    description, arg_docs, section, current = [], {}, None, None
+
+    for line in lines:
+        stripped = line.strip()
+
+        if stripped.endswith(":") and stripped[:-1] in ("Args", "Returns", "Restrictions", "Raises"):
+            section, current = stripped[:-1], None
+            continue
+
+        if section is None:
+            description.append(line)
+        elif section == "Args":
+            head, sep, rest = stripped.partition(":")
+            name = head.split("(")[0].strip()
+            if sep and name.isidentifier():
+                current = name
+                arg_docs[name] = rest.strip()
+            elif current and stripped:
+                arg_docs[current] += " " + stripped
+
+    return "\n".join(description).strip(), arg_docs
+
+
+def function_to_schema(func) -> dict:
+    """Builds an OpenAI-style tool schema from a function's signature and docstring."""
+
+    description, arg_docs = _parse_docstring(func.__doc__)
+    properties, required = {}, []
+
+    for name, param in inspect.signature(func).parameters.items():
+        if name in ("self", "cls"):
+            continue
+
+        prop = {"type": _JSON_TYPES.get(param.annotation, "string")}
+        if name in arg_docs:
+            prop["description"] = arg_docs[name]
+        properties[name] = prop
+
+        if param.default is inspect.Parameter.empty:
+            required.append(name)
+
+    return {
+        "type": "function",
+        "function": {
+            "name": func.__name__,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
+    }
+
+
 class ToolRegistry:
     def __init__(self, mcp_manager=None):
         self.native_tools = {}
+        self.native_schemas = {}
         self.mcp_manager = mcp_manager
         self.mcp_tool_names = set()
         self.mcp_schemas = []
@@ -18,9 +77,10 @@ class ToolRegistry:
         logger.info("Registered native tool: %s", func.__name__)
         
         self.native_tools[func.__name__] = func
+        self.native_schemas[func.__name__] = function_to_schema(func)
 
     def get_schema(self):
-        return [*self.native_tools.values(), *self.mcp_schemas]
+        return [*self.native_schemas.values(), *self.mcp_schemas]
 
     async def register_mcp_tools(self):
         """ Registers MCP tools
