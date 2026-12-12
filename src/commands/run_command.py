@@ -10,7 +10,7 @@ class RunCommand():
         self.MAX_OUTPUT_CHARS = max_output_chars
         self.sandbox = sandbox
 
-    def run_command(self, argv: list[str], timeout: int=5) -> dict:
+    def run_command(self, argv: list[str], timeout: int=600) -> dict:
         """Executes python command in docker container
         
         Args:
@@ -44,6 +44,7 @@ class RunCommand():
             - elapsed time includes sbx startup and reporting, so an early kill could look like it happened after the limit.
             - A script can deliberately return 124 or 137. this could lead to incorrect labelling.
         
+            - TODO no guarentees on whether a child spawned from a command will persist. 
         """
 
         if timeout <= 0:

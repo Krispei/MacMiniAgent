@@ -8,3 +8,5 @@ src/memory/data
 archived/
 log.json
 logs/
+.env
+ui/macos/build/

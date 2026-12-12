@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MacMiniAgent</title>
+<style>
+  :root {
+    --bg: #faf9f7; --panel: #f3f1ed; --surface: #ffffff; --border: #e4e0d8;
+    --text: #1f1e1c; --muted: #75716a; --accent: #c4623d; --accent-weak: #f6e6de;
+    --code-bg: #f0ede7; --danger: #b3261e; --ok: #2e7d4f;
+    --radius: 10px;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1e1d1b; --panel: #262522; --surface: #2c2b28; --border: #3a3834;
+      --text: #ecebe8; --muted: #9b978f; --accent: #e0805b; --accent-weak: #3c2c24;
+      --code-bg: #34322e; --danger: #f08b84; --ok: #7cc79a;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    color: var(--text); background: var(--bg);
+    display: grid; grid-template-columns: 250px 1fr; overflow: hidden;
+  }
+  button { font: inherit; color: inherit; cursor: pointer; }
+
+  /* Sidebar */
+  aside {
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .brand { padding: 16px 16px 10px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .brand .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .brand .dot.ok { background: var(--ok); }
+  .brand .dot.bad { background: var(--danger); }
+  #new-chat {
+    margin: 0 12px 10px; padding: 8px 10px; border: 1px solid var(--border);
+    background: var(--surface); border-radius: 8px; text-align: left;
+  }
+  #new-chat:hover { border-color: var(--accent); }
+  #conv-list { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
+  .conv {
+    display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-radius: 7px;
+    cursor: pointer; color: var(--text);
+  }
+  .conv:hover { background: var(--border); }
+  .conv.active { background: var(--accent-weak); }
+  .conv .title { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .conv .del { visibility: hidden; border: 0; background: none; color: var(--muted); padding: 0 4px; }
+  .conv:hover .del { visibility: visible; }
+  .conv .del:hover { color: var(--danger); }
+  .sidebar-foot { padding: 10px 16px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); }
+
+  /* Main */
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  #messages { flex: 1; overflow-y: auto; padding: 24px 0 8px; }
+  .thread { max-width: 780px; margin: 0 auto; padding: 0 24px; }
+  .empty { color: var(--muted); text-align: center; margin-top: 22vh; }
+  .empty h2 { color: var(--text); font-weight: 600; margin: 0 0 6px; }
+
+  .msg { margin: 0 0 18px; }
+  .msg.user .bubble {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px 14px; white-space: pre-wrap; word-wrap: break-word;
+  }
+  .msg.assistant .text { word-wrap: break-word; }
+  .msg.assistant .text > :first-child { margin-top: 0; }
+  .msg.assistant .text > :last-child { margin-bottom: 0; }
+  .meta { font-size: 12px; color: var(--muted); margin-top: 6px; }
+
+  details.step {
+    border: 1px solid var(--border); border-radius: 8px; margin: 8px 0; background: var(--surface);
+  }
+  details.step > summary {
+    list-style: none; cursor: pointer; padding: 6px 10px; display: flex; gap: 8px; align-items: center;
+    font-size: 13px; color: var(--muted);
+  }
+  details.step > summary::-webkit-details-marker { display: none; }
+  details.step > summary::before { content: "›"; display: inline-block; transition: transform .15s; }
+  details.step[open] > summary::before { transform: rotate(90deg); }
+  details.step .name { font-family: var(--mono); color: var(--text); }
+  details.step .args { font-family: var(--mono); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1; min-width: 0; }
+  details.step .status { margin-left: auto; font-size: 12px; }
+  details.step .status.err { color: var(--danger); }
+  details.step .body { border-top: 1px solid var(--border); padding: 8px 10px; }
+  details.step .body .label { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 4px 0; }
+  details.step pre { margin: 0 0 6px; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  details.thinking .body { white-space: pre-wrap; color: var(--muted); font-size: 13px; }
+
+  .error { color: var(--danger); border: 1px solid var(--danger); border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
+  .working { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+  .spinner { width: 12px; height: 12px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Markdown */
+  .text p { margin: 0 0 10px; }
+  .text h1, .text h2, .text h3, .text h4 { margin: 16px 0 8px; line-height: 1.3; }
+  .text h1 { font-size: 1.35em; } .text h2 { font-size: 1.2em; } .text h3, .text h4 { font-size: 1.05em; }
+  .text ul, .text ol { margin: 0 0 10px; padding-left: 22px; }
+  .text li { margin: 2px 0; }
+  .text a { color: var(--accent); }
+  .text blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted); }
+  code { font-family: var(--mono); font-size: 12.5px; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  pre { font-family: var(--mono); font-size: 12.5px; background: var(--code-bg); padding: 10px 12px; border-radius: 8px; overflow-x: auto; white-space: pre; }
+  pre code { background: none; padding: 0; }
+
+  /* Composer */
+  .composer-wrap { padding: 8px 0 18px; }
+  .composer {
+    border: 1px solid var(--border); background: var(--surface); border-radius: 14px;
+    padding: 10px 10px 8px 14px; box-shadow: 0 1px 2px rgba(0,0,0,.04);
+  }
+  .composer:focus-within { border-color: var(--accent); }
+  #input {
+    width: 100%; border: 0; outline: 0; resize: none; background: transparent; color: var(--text);
+    font: inherit; max-height: 220px; min-height: 22px;
+  }
+  .composer-bar { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .toggle {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted);
+    border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; background: none; user-select: none;
+  }
+  .toggle[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--accent-weak); }
+  .hint { font-size: 12px; color: var(--muted); }
+  #send {
+    margin-left: auto; border: 0; border-radius: 8px; padding: 6px 14px; background: var(--accent); color: #fff; font-weight: 500;
+  }
+  #send:disabled { opacity: .45; cursor: default; }
+  #send.stop { background: var(--text); color: var(--bg); }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand"><span class="dot" id="status-dot"></span>MacMiniAgent</div>
+  <button id="new-chat">+ New chat</button>
+  <div id="conv-list"></div>
+  <div class="sidebar-foot" id="model-info">Connecting…</div>
+</aside>
+
+<main>
+  <div id="messages"><div class="thread" id="thread"></div></div>
+  <div class="composer-wrap">
+    <div class="thread">
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="Message the agent…" autofocus></textarea>
+        <div class="composer-bar">
+          <button class="toggle" id="think" aria-pressed="false" title="Enable the model's thinking for this message">✦ Think</button>
+          <span class="hint">Enter to send · Shift+Enter for a new line</span>
+          <button id="send" disabled>Send</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script>
+const TOKEN = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+const $ = (s) => document.querySelector(s);
+const threadEl = $("#thread"), messagesEl = $("#messages"), inputEl = $("#input");
+const sendBtn = $("#send"), thinkBtn = $("#think");
+
+let currentId = null;
+let running = null;        // { controller, timer }
+let think = localStorage.getItem("think") === "1";
+
+// ---------- API ----------
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { "Authorization": `Bearer ${TOKEN}`, "Content-Type": "application/json", ...(opts.headers || {}) },
+  });
+  if (!res.ok) throw new Error((await res.text()) || res.statusText);
+  return res;
+}
+const getJSON = async (path, opts) => (await api(path, opts)).json();
+
+// ---------- Markdown (small, escapes first) ----------
+const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function inline(s) {
+  const codes = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`);
+  s = esc(s)
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[i])}</code>`);
+}
+
+function markdown(src) {
+  const lines = src.replace(/\r\n/g, "\n").split("\n");
+  let out = "", para = [], list = null;
+  const flushPara = () => { if (para.length) { out += `<p>${inline(para.join("\n")).replace(/\n/g, "<br>")}</p>`; para = []; } };
+  const flushList = () => { if (list) { out += `<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join("")}</${list.tag}>`; list = null; } };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let m;
+    if ((m = line.match(/^\s*```(\w*)/))) {
+      flushPara(); flushList();
+      const code = [];
+      while (++i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i]);
+      out += `<pre><code>${esc(code.join("\n"))}</code></pre>`;
+    } else if ((m = line.match(/^(#{1,4})\s+(.*)/))) {
+      flushPara(); flushList();
+      out += `<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`;
+    } else if ((m = line.match(/^\s*([-*]|\d+\.)\s+(.*)/))) {
+      flushPara();
+      const tag = /\d/.test(m[1]) ? "ol" : "ul";
+      if (!list || list.tag !== tag) { flushList(); list = { tag, items: [] }; }
+      list.items.push(m[2]);
+    } else if ((m = line.match(/^>\s?(.*)/))) {
+      flushPara(); flushList();
+      out += `<blockquote>${inline(m[1])}</blockquote>`;
+    } else if (!line.trim()) {
+      flushPara(); flushList();
+    } else if (list && /^\s{2,}\S/.test(line)) {
+      list.items[list.items.length - 1] += " " + line.trim();
+    } else {
+      flushList(); para.push(line);
+    }
+  }
+  flushPara(); flushList();
+  return out;
+}
+
+// ---------- Rendering ----------
+function el(tag, cls, html) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (html !== undefined) e.innerHTML = html;
+  return e;
+}
+
+function prettyJSON(s) {
+  try { return JSON.stringify(typeof s === "string" ? JSON.parse(s) : s, null, 2); } catch { return String(s); }
+}
+
+function argsPreview(s) {
+  try {
+    const o = typeof s === "string" ? JSON.parse(s) : s;
+    return Object.entries(o).map(([k, v]) => `${k}=${typeof v === "string" ? JSON.stringify(v.length > 40 ? v.slice(0, 40) + "…" : v) : JSON.stringify(v)}`).join(", ");
+  } catch { return String(s); }
+}
+
+function resultFailed(content) {
+  if (/^Tool error:/.test(content)) return true;
+  try { const o = JSON.parse(content.replace(/'/g, '"').replace(/\bNone\b/g, "null").replace(/\bTrue\b/g, "true").replace(/\bFalse\b/g, "false")); return o.success === false; } catch { return false; }
+}
+
+function renderUser(text) {
+  const m = el("div", "msg user");
+  m.appendChild(el("div", "bubble")).textContent = text;
+  threadEl.appendChild(m);
+}
+
+function newAssistant() {
+  const m = el("div", "msg assistant");
+  threadEl.appendChild(m);
+  return { root: m, tools: {} };
+}
+
+function renderEvent(a, ev) {
+  if (ev.type === "thinking") {
+    const d = el("details", "step thinking");
+    d.innerHTML = `<summary>Thinking</summary>`;
+    d.appendChild(el("div", "body")).textContent = ev.text;
+    a.root.insertBefore(d, a.working || null);
+  } else if (ev.type === "text") {
+    a.root.insertBefore(el("div", "text", markdown(ev.text)), a.working || null);
+  } else if (ev.type === "tool_call") {
+    const d = el("details", "step tool");
+    d.innerHTML = `<summary><span class="name"></span><span class="args"></span><span class="status">running…</span></summary>
+      <div class="body"><div class="label">Arguments</div><pre class="a"></pre><div class="label">Result</div><pre class="r">…</pre></div>`;
+    d.querySelector(".name").textContent = ev.name;
+    d.querySelector(".args").textContent = argsPreview(ev.arguments);
+    d.querySelector(".a").textContent = prettyJSON(ev.arguments);
+    a.root.insertBefore(d, a.working || null);
+    a.tools[ev.id] = d;
+  } else if (ev.type === "tool_result") {
+    const d = a.tools[ev.id];
+    if (!d) return;
+    d.querySelector(".r").textContent = ev.content;
+    const st = d.querySelector(".status");
+    const failed = resultFailed(ev.content);
+    st.textContent = failed ? "failed" : "done";
+    st.classList.toggle("err", failed);
+  } else if (ev.type === "error") {
+    a.root.insertBefore(el("div", "error"), a.working || null).textContent = ev.text;
+  } else if (ev.type === "stopped") {
+    a.root.insertBefore(el("div", "meta", "Stopped."), a.working || null);
+  }
+}
+
+function renderMeta(a, elapsed) {
+  if (elapsed != null) a.root.appendChild(el("div", "meta", `${elapsed}s`));
+}
+
+function renderEmpty() {
+  threadEl.innerHTML = `<div class="empty"><h2>What can I help with?</h2>Your agent runs locally on this Mac.</div>`;
+}
+
+function scrollDown(force) {
+  const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+  if (force || nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+// ---------- Sidebar ----------
+async function refreshList() {
+  const convs = await getJSON("/api/conversations");
+  const list = $("#conv-list");
+  list.innerHTML = "";
+  for (const c of convs) {
+    const row = el("div", "conv" + (c.id === currentId ? " active" : ""));
+    row.appendChild(el("span", "title")).textContent = c.title;
+    const del = row.appendChild(el("button", "del", "✕"));
+    del.title = "Delete chat";
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      if (!confirm(`Delete “${c.title}”?`)) return;
+      await api(`/api/conversations/${c.id}`, { method: "DELETE" });
+      if (c.id === currentId) { currentId = null; renderEmpty(); }
+      refreshList();
+    };
+    row.onclick = () => openConversation(c.id);
+    list.appendChild(row);
+  }
+}
+
+async function openConversation(id) {
+  if (running) return;
+  currentId = id;
+  localStorage.setItem("lastConv", id);
+  const conv = await getJSON(`/api/conversations/${id}`);
+  threadEl.innerHTML = "";
+  if (!conv.transcript.length) renderEmpty();
+  for (const t of conv.transcript) {
+    if (t.role === "user") renderUser(t.text);
+    else { const a = newAssistant(); t.events.forEach((ev) => renderEvent(a, ev)); renderMeta(a, t.elapsed); }
+  }
+  refreshList();
+  scrollDown(true);
+  inputEl.focus();
+}
+
+$("#new-chat").onclick = () => {
+  if (running) return;
+  currentId = null;
+  renderEmpty();
+  refreshList();
+  inputEl.focus();
+};
+
+// ---------- Sending ----------
+function setRunning(r) {
+  running = r;
+  sendBtn.textContent = r ? "Stop" : "Send";
+  sendBtn.classList.toggle("stop", !!r);
+  updateSend();
+}
+function updateSend() { sendBtn.disabled = !running && !inputEl.value.trim(); }
+
+async function send() {
+  const text = inputEl.value.trim();
+  if (!text || running) return;
+
+  if (!currentId) {
+    const c = await getJSON("/api/conversations", { method: "POST" });
+    currentId = c.id;
+    localStorage.setItem("lastConv", c.id);
+    threadEl.innerHTML = "";
+  }
+  threadEl.querySelector(".empty")?.remove();
+
+  inputEl.value = ""; autosize();
+  renderUser(text);
+  const a = newAssistant();
+  a.working = a.root.appendChild(el("div", "working", `<span class="spinner"></span><span class="t">Working… 0s</span>`));
+  scrollDown(true);
+
+  const controller = new AbortController();
+  const started = Date.now();
+  const timer = setInterval(() => { a.working.querySelector(".t").textContent = `Working… ${Math.round((Date.now() - started) / 1000)}s`; }, 1000);
+  setRunning({ controller, timer });
+  refreshList();
+
+  try {
+    const res = await api(`/api/conversations/${currentId}/messages`, {
+      method: "POST", body: JSON.stringify({ text, think }), signal: controller.signal,
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        const ev = JSON.parse(line);
+        if (ev.type === "done") { a.working.remove(); a.working = null; renderMeta(a, ev.elapsed); }
+        else renderEvent(a, ev);
+        scrollDown();
+      }
+    }
+  } catch (e) {
+    if (e.name === "AbortError") renderEvent(a, { type: "stopped" });
+    else renderEvent(a, { type: "error", text: String(e.message || e) });
+  } finally {
+    clearInterval(timer);
+    a.working?.remove();
+    setRunning(null);
+    refreshList();
+    inputEl.focus();
+  }
+}
+
+sendBtn.onclick = () => (running ? running.controller.abort() : send());
+inputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+});
+function autosize() { inputEl.style.height = "auto"; inputEl.style.height = Math.min(inputEl.scrollHeight, 220) + "px"; updateSend(); }
+inputEl.addEventListener("input", autosize);
+
+function renderThink() { thinkBtn.setAttribute("aria-pressed", String(think)); }
+thinkBtn.onclick = () => { think = !think; localStorage.setItem("think", think ? "1" : "0"); renderThink(); };
+
+// ---------- Boot ----------
+(async function boot() {
+  renderThink();
+  renderEmpty();
+  try {
+    const info = await getJSON("/api/info");
+    $("#status-dot").classList.add("ok");
+    $("#model-info").textContent = `${info.model} · ${info.provider} · ${info.tools.length} tools`;
+    $("#model-info").title = info.tools.join("\n");
+    await refreshList();
+    const last = localStorage.getItem("lastConv");
+    if (last && document.querySelector(".conv")) {
+      try { await openConversation(last); } catch { /* deleted */ }
+    }
+  } catch (e) {
+    $("#status-dot").classList.add("bad");
+    $("#model-info").textContent = TOKEN ? `Server error: ${e.message}` : "Missing token: open the URL the server printed.";
+  }
+})();
+</script>
+</body>
+</html>

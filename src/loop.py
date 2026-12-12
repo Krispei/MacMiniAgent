@@ -1,3 +1,4 @@
+import inspect
 import json
 import time
 
@@ -42,7 +43,15 @@ class Agent:
     async def register_mcp_tools(self):
         await self.registry.register_mcp_tools()
 
-    async def run(self, user_input: str) -> str:
+    async def run(self, user_input: str, on_event=None) -> str:
+        """Runs one task. `on_event`, if given, is called (sync or async) with a dict
+        for each step: thinking, text, tool_call, tool_result. It only observes."""
+
+        async def emit(event: dict):
+            if on_event is not None:
+                result = on_event(event)
+                if inspect.isawaitable(result):
+                    await result
 
         self.workingMemory.add_to_current_task({
             "role": "user",
@@ -70,6 +79,11 @@ class Agent:
 
             self.log_response(response, content, thinking, elapsed)
 
+            if thinking:
+                await emit({"type": "thinking", "text": thinking})
+            if content:
+                await emit({"type": "text", "text": content})
+
             msg = {"role": "assistant", "content": content}
 
             if not tool_calls:
@@ -90,6 +104,13 @@ class Agent:
             for tool_call in tool_calls:
                 name = tool_call.function.name
 
+                await emit({
+                    "type": "tool_call",
+                    "id": tool_call.id,
+                    "name": name,
+                    "arguments": tool_call.function.arguments,
+                })
+
                 try:
                     arguments = json.loads(tool_call.function.arguments or "{}")
                     result = await self.registry.execute(
@@ -98,6 +119,13 @@ class Agent:
                     )
                 except Exception as e:
                     result = f"Tool error: {e}"
+
+                await emit({
+                    "type": "tool_result",
+                    "id": tool_call.id,
+                    "name": name,
+                    "content": str(result),
+                })
 
                 self.workingMemory.add_to_current_task({
                     "role": "tool",
