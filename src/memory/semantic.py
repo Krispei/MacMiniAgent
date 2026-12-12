@@ -1,27 +1,33 @@
-import json
 import uuid
 import numpy as np
 from datetime import datetime, timezone
+from db import Database
 from retrieval.BM25 import BM25Search
 from retrieval.embed import embed_document
 from retrieval.KNN import KNN
-from pathlib import Path
 
 class MemoryNotFoundError(LookupError):
     pass
 
-class SemanticMemory:
-    def __init__(self, db_path):
-        self.db_path = db_path 
-        self.BM25index = BM25Search()
-        self.ids = self._get_ids()
 
-        memories = self._load_memories()
-        self.BM25index.build(memories)
+def _embedding_to_blob(embedding) -> bytes:
+    return np.asarray(embedding, dtype=np.float32).tobytes()
+
+
+def _blob_to_embedding(blob: bytes) -> np.ndarray:
+    return np.frombuffer(blob, dtype=np.float32)
+
+
+class SemanticMemory:
+    def __init__(self, database: Database):
+        self.database = database
+        self.BM25index = BM25Search()
+
+        self.BM25index.build(self._load_memories())
 
     def save(self, content: str):
         '''saves a memory into the semantic memory database + creates embedding
-        
+
         memories are dicts with the following keys:
             - id: memory id
             - content: text memory content
@@ -40,26 +46,30 @@ class SemanticMemory:
         '''
 
         embedding = embed_document(content=content, is_query=True)[0]
+        now = datetime.now(timezone.utc).isoformat()
 
         memory = {
             "id": str(uuid.uuid4()),
             "content": content,
             "embedding": embedding,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "updated_at": datetime.now(timezone.utc).isoformat()
+            "created_at": now,
+            "updated_at": now,
         }
 
-        memories = self._load_memories()
-        memories.append(memory)
+        with self.database.transaction() as conn:
+            conn.execute(
+                "INSERT INTO semantic_memories (id, content, embedding, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (memory["id"], content, _embedding_to_blob(embedding), now, now),
+            )
 
-        self.ids.add(memory["id"])
-        self._persist_memories(memories=memories)
+        self._rebuild_bm25()
 
         return self._strip_embedding_for_return(memories=[memory])
 
     def search(self, query: str, top_k=3) -> dict:
         '''Uses BM25 + embedding search to retrieve top_k relevant documents
-        
+
         Args:
             query: text query to search for
             top_k: k number of documents requested. DEFAULT 3
@@ -70,12 +80,12 @@ class SemanticMemory:
                 Vector seach (list): list of memory objects retrieved from vector search
         '''
 
-        memories = self._load_memories()
-
         retrieved = {
             "BM25" : None,
             "Vector search": None
         }
+
+        memories = self._load_memories()
 
         if not memories:
             return retrieved
@@ -83,24 +93,21 @@ class SemanticMemory:
         self.BM25index.build(memories)
 
         memories_BM25 = self.BM25index.search(query=query, top_k=top_k)
-        memories_vector = self._vector_search(query=query, top_k=top_k)
+        memories_vector = self._vector_search(query=query, top_k=top_k, memories=memories)
 
-        formatted_BM25_memories = self._strip_embedding_for_return(memories=memories_BM25)
-        formatted_vector_memories = self._strip_embedding_for_return(memories=memories_vector)
-
-        retrieved["BM25"] = formatted_BM25_memories
-        retrieved["Vector search"] = formatted_vector_memories
+        retrieved["BM25"] = self._strip_embedding_for_return(memories=memories_BM25)
+        retrieved["Vector search"] = self._strip_embedding_for_return(memories=memories_vector)
 
         return retrieved
 
 
-    def update(self, memory_id: str, content: str) -> bool:
+    def update(self, memory_id: str, content: str) -> dict:
         '''updates a memory's content given a memory id
-        
+
         Args:
             memory_id : string memory id
             content : updated memory content
-        
+
         Returns:
             updated memory (dict) with keys:
                 - id (str): memory id
@@ -109,135 +116,110 @@ class SemanticMemory:
                 - updated_at (str): date updated
         '''
 
-        if memory_id not in self.ids:
+        if not self._exists(memory_id):
             raise MemoryNotFoundError(f"Memory id not found: {memory_id}")
-        
-        memories = self._load_memories()
-        updated_memory_embedding = embed_document(content=content, is_query=True)[0]
 
-        updated_formatted_memory = None
+        embedding = embed_document(content=content, is_query=True)[0]
+        now = datetime.now(timezone.utc).isoformat()
 
-        for memory in memories:
-            if memory['id'] == memory_id:
-                memory['content'] = content
-                memory['embedding'] = updated_memory_embedding
-                memory['updated_at'] = datetime.now(timezone.utc).isoformat()
-                updated_formatted_memory = self._strip_embedding_for_return(memories=[memory])
-                break
+        with self.database.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE semantic_memories SET content = ?, embedding = ?, updated_at = ? WHERE id = ?",
+                (content, _embedding_to_blob(embedding), now, memory_id),
+            )
+            if cursor.rowcount == 0:
+                raise MemoryNotFoundError(f"Memory id not found: {memory_id}")
+            row = conn.execute(
+                "SELECT id, content, created_at, updated_at FROM semantic_memories WHERE id = ?",
+                (memory_id,),
+            ).fetchone()
 
-        self._persist_memories(memories=memories)
+        self._rebuild_bm25()
 
-        return updated_formatted_memory
+        return dict(row)
 
 
     def delete(self, memory_id: str) -> bool:
         '''deletes a memory given a memory id
-        
+
         Args:
             memory_id : string memory id
-        
+
         Returns:
             True on success
         '''
 
-        if memory_id not in self.ids:
-            raise MemoryNotFoundError(f"Memory id not found: {memory_id}")
+        with self.database.transaction() as conn:
+            cursor = conn.execute("DELETE FROM semantic_memories WHERE id = ?", (memory_id,))
+            if cursor.rowcount == 0:
+                raise MemoryNotFoundError(f"Memory id not found: {memory_id}")
 
-        memories = self._load_memories()
-
-        new_memories = [m for m in memories if m['id'] != memory_id]
-
-        self.ids.remove(memory_id)
-        self._persist_memories(memories=new_memories) 
+        self._rebuild_bm25()
 
         return True
 
-    def _get_ids_and_embeddings(self):
-        '''Helper function to get the id and corresponding embedding of every memory
-        '''
-
-        memories = self._load_memories()
-
-        ids, embeddings = [], []
-        
-        for i in range(len(memories)):
-            ids.append(memories[i]["id"])
-            embeddings.append(memories[i]["embedding"])
-
-        return ids, embeddings
-
-    def _vector_search(self, query: str, top_k: int) -> list[dict]:
-        ''' Performs vector search on the semantic memory db
+    def _vector_search(self, query: str, top_k: int, memories: list[dict]) -> list[dict]:
+        ''' Performs vector search over the given memories
 
         Args:
             query: string query
             top_k: number of items to retrieve
+            memories: list of UNFORMATTED memory objects (with embeddings) to search
 
         Returns:
             List[dict] list of UNFORMATTED memory objects
         '''
 
-        ids, embeddings = self._get_ids_and_embeddings()
-
         #Handles Empty memory:
-        if len(embeddings) == 0:
+        if len(memories) == 0:
             return []
 
-        ids = np.array(ids)
-        embeddings = np.array(embeddings)
+        ids = np.array([m["id"] for m in memories])
+        embeddings = np.array([m["embedding"] for m in memories])
 
         query_embedding = embed_document(content=query, is_query=True)
         k_documents_idx = KNN(document_embeddings=embeddings, query_embedding=query_embedding, top_k=top_k)
 
-        k_ids = ids[k_documents_idx]
+        k_ids = set(ids[k_documents_idx].tolist())
 
-        k_ids = k_ids.tolist()
-
-        memories = self._load_memories()
-
-        out = []
-
-        for memory in memories:
-            if memory['id'] in k_ids:
-                out.append(memory)
-
-        return out
+        return [memory for memory in memories if memory['id'] in k_ids]
 
 
-    def _load_memories(self):
-        '''Private helper function: loads memories (handles initially empty memory files)
-        
-        Args:
-            None
-        
+    def _load_memories(self) -> list[dict]:
+        '''Private helper function: loads every memory (embedding as a float32 numpy array)
+
         Returns:
-            list[Dict]
+            list[Dict] with keys id, content, embedding, created_at, updated_at
         '''
 
-        path = Path(self.db_path)
-    
-        if not path.exists() or path.stat().st_size == 0:
-            return []
-    
-        with open(path, "r") as f:
-            return json.load(f)
-    
-    def _persist_memories(self, memories) -> None:
-        """Writes memories into semantic memory db
+        with self.database.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, content, embedding, created_at, updated_at "
+                "FROM semantic_memories ORDER BY created_at, rowid"
+            ).fetchall()
 
-        Args:
-            memories: list[dict] containing unformatted memory objects
-        
-        returns:
-            None
-        """
+        memories = []
+        for row in rows:
+            memory = dict(row)
+            memory["embedding"] = _blob_to_embedding(memory["embedding"])
+            memories.append(memory)
 
-        path = Path(self.db_path)
-    
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(memories, f, indent=4)
-    
-        self.BM25index.build(memories)
+        return memories
+
+    def _exists(self, memory_id: str) -> bool:
+        with self.database.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM semantic_memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+        return row is not None
+
+    def _rebuild_bm25(self) -> None:
+        """Rebuilds the in-memory BM25 index from the database"""
+
+        with self.database.connect() as conn:
+            rows = conn.execute("SELECT id, content FROM semantic_memories").fetchall()
+
+        self.BM25index.build([dict(row) for row in rows])
 
     def _strip_embedding_for_return(self, memories: list[dict]) -> list[dict]:
         """Strips the embedding from the memory object. Used before sending the memory object to the LLM to prevent context bloat
@@ -253,15 +235,5 @@ class SemanticMemory:
 
         for memory in memories:
             stripped.append({key: memory[key] for key in memory if key != "embedding"})
-        
+
         return stripped
-
-    def _get_ids(self) -> set:
-        """Helper function to get all ids for easy id lookup"""
-
-        ids = set()
-        for memory in self._load_memories():
-            ids.add(memory["id"])
-
-        return ids
-    

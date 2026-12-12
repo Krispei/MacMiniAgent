@@ -17,10 +17,11 @@ from logger import logger
 from prompts import SYSTEM_PROMPT
 
 class Agent:
-    def __init__(self, model, max_tool_limit, MCPManager):
+    def __init__(self, model, max_tool_limit, MCPManager, database):
         self.model=model
+        self.database = database
         self.workingMemory = WorkingMemory(max_messages=50, model=model)
-        self.semanticMemory = SemanticMemory(db_path="src/memory/data/semantic.json")
+        self.semanticMemory = SemanticMemory(database=self.database)
         self.FileSystem = FileSystem(vault_path="/Users/wonupark/Desktop/vault")
         self.registry = ToolRegistry(mcp_manager=MCPManager)
 

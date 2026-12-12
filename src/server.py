@@ -26,10 +26,12 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from db import Database
 from logger import logger
 from loop import Agent
 from main import create_servers
 from MCP.MCP_manager import MCPManager
+from memory.conversations import ConversationStore
 from memory.working import WorkingMemory
 from model import Model
 
@@ -37,7 +39,6 @@ load_dotenv()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UI_FILE = REPO_ROOT / "ui" / "index.html"
-CONVERSATIONS_DIR = REPO_ROOT / "src" / "memory" / "data" / "conversations"
 
 WORKING_MEMORY_SIZE = 50  # same as Agent's default
 MAX_TOOL_LIMIT = 10       # same as main.py
@@ -56,30 +57,23 @@ class Conversation:
         self.transcript: list[dict] = []  # what the UI renders
         self.memory = WorkingMemory(max_messages=WORKING_MEMORY_SIZE, model=None)
 
-    @property
-    def path(self) -> Path:
-        return CONVERSATIONS_DIR / f"{self.id}.json"
-
     def summary(self) -> dict:
         return {"id": self.id, "title": self.title, "updated_at": self.updated_at}
 
     def save(self):
-        CONVERSATIONS_DIR.mkdir(parents=True, exist_ok=True)
-        data = {
+        # Sync on purpose: it's a fast local write, and awaiting a thread from the
+        # turn's `finally` could be cut short by a cancelled turn (Stop button).
+        state.store.save({
             "id": self.id,
             "title": self.title,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "transcript": self.transcript,
             "history": self.memory.history,
-        }
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(self.path)
+        })
 
     @classmethod
-    def load(cls, path: Path) -> "Conversation":
-        data = json.loads(path.read_text(encoding="utf-8"))
+    def from_row(cls, data: dict) -> "Conversation":
         conv = cls(data["id"], data.get("title", "New chat"), data.get("created_at"))
         conv.updated_at = data.get("updated_at", conv.created_at)
         conv.transcript = data.get("transcript", [])
@@ -90,6 +84,8 @@ class Conversation:
 class State:
     agent: Agent
     model: Model
+    database: Database
+    store: ConversationStore
     conversations: dict[str, Conversation]
     lock: asyncio.Lock  # one turn at a time: the agent and model are shared
 
@@ -99,13 +95,12 @@ state = State()
 
 def load_conversations() -> dict[str, Conversation]:
     convs = {}
-    if CONVERSATIONS_DIR.exists():
-        for path in CONVERSATIONS_DIR.glob("*.json"):
-            try:
-                conv = Conversation.load(path)
-                convs[conv.id] = conv
-            except Exception:
-                logger.exception("Could not load conversation %s", path)
+    for row in state.store.load_all():
+        try:
+            conv = Conversation.from_row(row)
+            convs[conv.id] = conv
+        except Exception:
+            logger.exception("Could not load conversation %s", row.get("id"))
     return convs
 
 
@@ -188,7 +183,7 @@ async def get_conversation(request: Request):
 async def delete_conversation(request: Request):
     conv = state.conversations.pop(request.path_params["conv_id"], None)
     if conv is not None:
-        conv.path.unlink(missing_ok=True)
+        state.store.delete(conv.id)
     return JSONResponse({"ok": True})
 
 
@@ -285,7 +280,13 @@ def build_app(args, token: str) -> Starlette:
                 think=False,
                 provider=args.provider,
             )
-            state.agent = Agent(model=state.model, max_tool_limit=MAX_TOOL_LIMIT, MCPManager=mcp)
+            state.database = Database()
+            state.database.init()
+            state.store = ConversationStore(state.database)
+            state.agent = Agent(
+                model=state.model, max_tool_limit=MAX_TOOL_LIMIT, MCPManager=mcp,
+                database=state.database,
+            )
             await state.agent.register_mcp_tools()
             state.conversations = load_conversations()
             state.lock = asyncio.Lock()

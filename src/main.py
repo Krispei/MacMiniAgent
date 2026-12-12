@@ -8,17 +8,21 @@ import asyncio
 import argparse
 import os
 from dotenv import load_dotenv
+from db import Database
 
 load_dotenv()
 
 async def main(args):
+
+    db = Database()
+    db.init()
 
     servers = create_servers()
 
     async with MCPManager(servers=servers) as mcp:
   
         model = Model(args.model, base_url=os.getenv("OMLX_BASE_URL"), api_key=os.getenv("OMLX_API_KEY"), think=args.think, provider=args.provider)
-        agent = Agent(model=model, max_tool_limit=10, MCPManager=mcp)
+        agent = Agent(model=model, max_tool_limit=10, MCPManager=mcp, database=db)
 
         await agent.register_mcp_tools()
 
