@@ -3,7 +3,7 @@ import asyncio
 from mail import client
 
 
-class EmailTools:
+class MailboxTools:
     """Agent tools over the connected email accounts. Kept to three short schemas."""
 
     def __init__(self, store):
@@ -13,7 +13,7 @@ class EmailTools:
         # Runs in a worker thread: fetching the secret may refresh an OAuth token.
         return fn(acct, self.store.password(acct), *args)
 
-    async def search_email(self, account: str = "all", query: str = "", unread_only: bool = False) -> str:
+    async def search_mailbox(self, account: str = "all", query: str = "", unread_only: bool = False) -> str:
         """
         List recent inbox emails (newest first, max 10 per account). Use account "all" or an account label.
 
@@ -40,9 +40,9 @@ class EmailTools:
 
         return "\n".join(await asyncio.gather(*(one(a) for a in accounts)))
 
-    async def read_email(self, account: str, uid: str) -> str:
+    async def read_mailbox(self, account: str, uid: str) -> str:
         """
-        Read one email by the uid shown in search_email.
+        Read one email by the uid shown in search_mailbox.
 
         Args:
             account: Account label.
@@ -52,7 +52,7 @@ class EmailTools:
         m = await asyncio.to_thread(self._run, client.read, a, uid)
         return f"From: {m['from']}\nTo: {m['to']}\nDate: {m['date']}\nSubject: {m['subject']}\n\n{m['body']}"
 
-    async def send_email(self, account: str, to: str, subject: str, body: str) -> str:
+    async def send_mailbox(self, account: str, to: str, subject: str, body: str) -> str:
         """
         Send a plain-text email from one account. Only after Wonu approved the content.
 
