@@ -56,7 +56,10 @@ def _err(e: Exception) -> str:
     msg = e.args[0] if e.args else str(e)
     if isinstance(msg, bytes):
         msg = msg.decode(errors="replace")
-    return str(msg)[:200]
+    msg = str(msg)[:200]
+    if "basic authentication is disabled" in msg.lower():
+        msg += " (Microsoft no longer allows passwords here: use 'Sign in with Microsoft'.)"
+    return msg
 
 
 def _search_criteria(query: str, unread_only: bool) -> list[str]:

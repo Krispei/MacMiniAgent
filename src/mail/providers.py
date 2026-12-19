@@ -3,8 +3,6 @@
 PROVIDERS: dict[str, dict] = {
     "gmail":   {"name": "Gmail",           "imap_host": "imap.gmail.com",        "smtp_host": "smtp.gmail.com",
                 "help": "Needs an app password (Google Account > Security > App passwords)."},
-    "outlook": {"name": "Outlook / Hotmail", "imap_host": "outlook.office365.com", "smtp_host": "smtp.office365.com",
-                "help": "Microsoft has disabled password sign-in for many personal accounts; an app password only works if your account still allows it."},
     "outlook_oauth": {"name": "Outlook (Microsoft sign-in)", "imap_host": "outlook.office365.com",
                 "smtp_host": "smtp.office365.com", "oauth": True, "help": ""},
     "icloud":  {"name": "iCloud",          "imap_host": "imap.mail.me.com",      "smtp_host": "smtp.mail.me.com",
