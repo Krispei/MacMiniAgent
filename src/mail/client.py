@@ -9,7 +9,7 @@ from email.header import decode_header, make_header
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 
-from mail.oauth import xoauth2
+from mail.oauth import kind_for_provider, xoauth2
 
 TIMEOUT = 20
 
@@ -24,7 +24,7 @@ def _dh(value) -> str:
 def _imap(acct: dict, password: str) -> imaplib.IMAP4_SSL:
     conn = imaplib.IMAP4_SSL(acct["imap_host"], acct["imap_port"], timeout=TIMEOUT,
                              ssl_context=ssl.create_default_context())
-    if acct["provider"] == "outlook_oauth":
+    if kind_for_provider(acct["provider"]):
         conn.authenticate("XOAUTH2", lambda _: xoauth2(acct["username"], password).encode())
     else:
         conn.login(acct["username"], password)
@@ -32,7 +32,7 @@ def _imap(acct: dict, password: str) -> imaplib.IMAP4_SSL:
 
 
 def _smtp_login(s: smtplib.SMTP, acct: dict, password: str):
-    if acct["provider"] == "outlook_oauth":
+    if kind_for_provider(acct["provider"]):
         s.auth("XOAUTH2", lambda challenge=None: xoauth2(acct["username"], password), initial_response_ok=True)
     else:
         s.login(acct["username"], password)
@@ -56,7 +56,10 @@ def _err(e: Exception) -> str:
     msg = e.args[0] if e.args else str(e)
     if isinstance(msg, bytes):
         msg = msg.decode(errors="replace")
-    return str(msg)[:200]
+    msg = str(msg)[:200]
+    if "basic authentication is disabled" in msg.lower():
+        msg += " (Microsoft no longer allows passwords here: use 'Sign in with Microsoft'.)"
+    return msg
 
 
 def _search_criteria(query: str, unread_only: bool) -> list[str]:

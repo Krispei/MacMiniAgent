@@ -7,9 +7,33 @@ import WebKit
 
 let preferredPort: UInt16 = 8765
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+// A web view whose top strip drags the window, except over the controls the page
+// reports (buttons, fields). The page posts {dragHeight, noDrag: [[x,y,w,h]]}
+// to the "chrome" message handler whenever its layout changes.
+final class ChromeWebView: WKWebView {
+    var dragHeight: CGFloat = 0
+    var noDrag: [NSRect] = []
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let y = isFlipped ? p.y : bounds.height - p.y  // top-left origin, like the page
+        let inStrip = y < dragHeight && !noDrag.contains { $0.contains(NSPoint(x: p.x, y: y)) }
+        guard inStrip, let window else { return super.mouseDown(with: event) }
+        if event.clickCount == 2 {
+            switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+            case "Minimize": window.performMiniaturize(nil)
+            case "None": break
+            default: window.performZoom(nil)
+            }
+        } else {
+            window.performDrag(with: event)
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     var window: NSWindow!
-    var webView: WKWebView!
+    var webView: ChromeWebView!
     var server: Process?
     var port: UInt16 = preferredPort
     let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -19,18 +43,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
 
+        // Tell the page whether fingers are on the trackpad, like AppKit scroll views know:
+        // the web platform hides the scroll phase, and the calendar's spring needs it.
+        NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, let web = self.webView, event.window === web.window else { return event }
+            let touching: NSEvent.Phase = [.began, .changed, .stationary, .mayBegin]
+            let phase: String
+            if !event.momentumPhase.isEmpty { phase = "momentum" }
+            else if !event.phase.intersection(touching).isEmpty { phase = "touch" }
+            else if !event.phase.isEmpty { phase = "end" }   // .ended / .cancelled
+            else { phase = "mouse" }
+            web.evaluateJavaScript("window.__wheelPhase&&window.__wheelPhase('\(phase)')", completionHandler: nil)
+            return event
+        }
+
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
-        webView = WKWebView(frame: .zero, configuration: config)
+        config.userContentController.add(self, name: "chrome")
+        // Forward page errors to the server log so a blank window can be diagnosed.
+        config.userContentController.add(self, name: "uilog")
+        config.userContentController.addUserScript(WKUserScript(source: """
+            (() => {
+              const send = (m) => { try { window.webkit.messageHandlers.uilog.postMessage(String(m)); } catch {} };
+              addEventListener("error", (e) => send(`${e.message} at ${e.filename}:${e.lineno}:${e.colno}`));
+              addEventListener("unhandledrejection", (e) => send(`Unhandled rejection: ${e.reason && (e.reason.stack || e.reason)}`));
+              const err = console.error.bind(console);
+              console.error = (...a) => { send(a.join(" ")); err(...a); };
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        webView = ChromeWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
+        if #available(macOS 13.3, *) { webView.isInspectable = true }  // Safari ▸ Develop
 
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.title = "MacMiniAgent"
+        // The page draws the title area; the traffic lights sit over its sidebar.
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.minSize = NSSize(width: 640, height: 420)
         window.contentView = webView
         window.setFrameAutosaveName("MacMiniAgentWindow")
@@ -54,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
 
         port = isPortFree(preferredPort) ? preferredPort : freePort()
+        uiLog("starting server on port \(port)")
         showStatus("Starting agent…")
 
         try? FileManager.default.createDirectory(atPath: "\(repo)/logs", withIntermediateDirectories: true)
@@ -87,12 +142,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func waitForServer(deadline: Date) {
         guard let server, server.isRunning else { return }
+        // Never cached: a stale 200 from an earlier launch would load the page too early.
         let url = URL(string: "http://127.0.0.1:\(port)/api/health")!
-        URLSession.shared.dataTask(with: url) { [weak self] _, response, _ in
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 2)
+        healthSession.dataTask(with: request) { [weak self] _, response, _ in
             DispatchQueue.main.async {
                 guard let self else { return }
                 if (response as? HTTPURLResponse)?.statusCode == 200 {
-                    self.webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(self.port)/#token=\(self.token)")!))
+                    self.uiLog("health ok on port \(self.port); loading page")
+                    self.pageRetries = 0
+                    self.loadPage()
                 } else if Date() < deadline {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.waitForServer(deadline: deadline) }
                 } else {
@@ -103,6 +162,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     var quitting = false
+    var pageRetries = 0
+    let healthSession: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return URLSession(configuration: c)
+    }()
+
+    func loadPage() {
+        webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(port)/#token=\(token)")!))
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
@@ -136,6 +206,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     // MARK: Web view delegates
+
+    func uiLog(_ text: String) {
+        guard !repoPath.isEmpty, let line = "\(Date()) \(text)\n".data(using: .utf8) else { return }
+        let path = "\(repoPath)/logs/ui-app.log"
+        if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
+        guard let h = FileHandle(forWritingAtPath: path) else { return }
+        h.seekToEndOfFile(); h.write(line); try? h.close()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        uiLog("loaded \(webView.url?.path ?? "-") frame=\(webView.frame) window=\(window.frame)")
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        uiLog("load failed: \(error.localizedDescription)")
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        uiLog("load failed (provisional): \(error.localizedDescription)")
+        // The server may still be coming up: retry for a few seconds, then say so.
+        guard let server, server.isRunning else { return }
+        if pageRetries < 20 {
+            pageRetries += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.loadPage() }
+        } else {
+            showStatus("Couldn't open the agent page: \(error.localizedDescription). See \(logPath)", error: true)
+        }
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        uiLog("web content process terminated; reloading")
+        webView.reload()
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "uilog" { return uiLog("page: \(message.body)") }
+        guard message.name == "chrome", let body = message.body as? [String: Any] else { return }
+        webView.dragHeight = CGFloat((body["dragHeight"] as? NSNumber)?.doubleValue ?? 0)
+        webView.noDrag = ((body["noDrag"] as? [[NSNumber]]) ?? []).compactMap { r in
+            r.count == 4 ? NSRect(x: r[0].doubleValue, y: r[1].doubleValue, width: r[2].doubleValue, height: r[3].doubleValue) : nil
+        }
+    }
 
     // Open external links in the default browser.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,

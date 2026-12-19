@@ -82,15 +82,20 @@ class ToolRegistry:
     def get_schema(self):
         return [*self.native_schemas.values(), *self.mcp_schemas]
 
-    async def register_mcp_tools(self):
+    async def register_mcp_tools(self, hidden_servers: frozenset = frozenset()):
         """ Registers MCP tools
+        Tools of `hidden_servers` stay callable through the MCP manager (native wrapper
+        tools use them) but are not offered to the model.
         TODO: add duplicate checking / collision with native tools
         """
 
         if self.mcp_manager is None:
             return
 
-        self.mcp_schemas = await self.mcp_manager.get_ollama_tools()
+        self.mcp_schemas = [
+            t for t in await self.mcp_manager.get_ollama_tools()
+            if t["function"]["name"].split("__", 1)[0] not in hidden_servers
+        ]
 
         mcp_tool_names = []
 

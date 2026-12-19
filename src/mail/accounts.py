@@ -52,11 +52,12 @@ class AccountStore:
         self.db = database
         self.keychain = keychain or Keychain()
         self._tokens: dict[str, dict] = {}
+        self.clients = oauth.OAuthClients(self.keychain)
 
     @staticmethod
     def _public(row) -> dict:
         d = dict(row)
-        d["oauth"] = d["provider"] == "outlook_oauth"
+        d["oauth"] = oauth.kind_for_provider(d["provider"]) is not None
         d["provider_name"] = PROVIDERS.get(d["provider"], {}).get("name", d["provider"])
         return d
 
@@ -118,29 +119,31 @@ class AccountStore:
             self.keychain.delete(account_id)
         return bool(n)
 
-    def add_oauth(self, *, address: str, refresh_token: str, label: str = "") -> dict:
-        """Store a Microsoft account signed in via OAuth; the Keychain holds the refresh token."""
+    def add_oauth(self, *, kind: str, address: str, refresh_token: str, label: str = "") -> dict:
+        """Store an account signed in via OAuth; the Keychain holds the refresh token."""
+        provider = oauth.KINDS[kind]["account_provider"]
         existing = next((a for a in self.list() if a["address"].lower() == address.lower()), None)
         if existing:  # re-signing in refreshes the stored token
             self.keychain.set(existing["id"], refresh_token)
+            self._tokens.pop(existing["id"], None)
             return existing
-        preset = PROVIDERS["outlook_oauth"]
-        acct = self.add(provider="outlook_oauth", address=address, password=refresh_token, label=label,
+        preset = PROVIDERS[provider]
+        return self.add(provider=provider, address=address, password=refresh_token, label=label,
                         imap_host=preset["imap_host"], smtp_host=preset["smtp_host"], _oauth=True)
-        return acct
 
     def password(self, account: dict) -> str:
         """The secret to sign in with: the password, or a fresh OAuth access token. Blocking."""
         stored = self.keychain.get(account["id"])
-        if account["provider"] != "outlook_oauth":
+        kind = oauth.kind_for_provider(account["provider"])
+        if kind is None:
             return stored
         cached = self._tokens.get(account["id"])
         if cached and cached["expires_at"] > time.time():
             return cached["access_token"]
         try:
-            t = oauth.refresh(stored)
+            t = oauth.refresh(kind, self.clients.require(kind), stored)
         except oauth.OAuthError as e:
-            raise RuntimeError(f"Outlook sign-in expired ({e}). Remove and re-add the account.") from None
+            raise RuntimeError(f"Sign-in expired ({e}). Remove and re-add the account.") from None
         self._tokens[account["id"]] = t
         if t["refresh_token"] != stored:
             self.keychain.set(account["id"], t["refresh_token"])
