@@ -10,3 +10,4 @@ log.json
 logs/
 .env
 ui/macos/build/
+src/data/

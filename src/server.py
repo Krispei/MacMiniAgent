@@ -26,10 +26,16 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from db import Database
 from logger import logger
 from loop import Agent
+from mail import client as mail_client
+from mail import oauth
+from mail.accounts import KeychainError
+from mail.providers import PROVIDERS
 from main import create_servers
 from MCP.MCP_manager import MCPManager
+from memory.conversations import ConversationStore
 from memory.working import WorkingMemory
 from model import Model
 
@@ -37,7 +43,6 @@ load_dotenv()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UI_FILE = REPO_ROOT / "ui" / "index.html"
-CONVERSATIONS_DIR = REPO_ROOT / "src" / "memory" / "data" / "conversations"
 
 WORKING_MEMORY_SIZE = 50  # same as Agent's default
 MAX_TOOL_LIMIT = 10       # same as main.py
@@ -56,30 +61,23 @@ class Conversation:
         self.transcript: list[dict] = []  # what the UI renders
         self.memory = WorkingMemory(max_messages=WORKING_MEMORY_SIZE, model=None)
 
-    @property
-    def path(self) -> Path:
-        return CONVERSATIONS_DIR / f"{self.id}.json"
-
     def summary(self) -> dict:
         return {"id": self.id, "title": self.title, "updated_at": self.updated_at}
 
     def save(self):
-        CONVERSATIONS_DIR.mkdir(parents=True, exist_ok=True)
-        data = {
+        # Sync on purpose: it's a fast local write, and awaiting a thread from the
+        # turn's `finally` could be cut short by a cancelled turn (Stop button).
+        state.store.save({
             "id": self.id,
             "title": self.title,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "transcript": self.transcript,
             "history": self.memory.history,
-        }
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(self.path)
+        })
 
     @classmethod
-    def load(cls, path: Path) -> "Conversation":
-        data = json.loads(path.read_text(encoding="utf-8"))
+    def from_row(cls, data: dict) -> "Conversation":
         conv = cls(data["id"], data.get("title", "New chat"), data.get("created_at"))
         conv.updated_at = data.get("updated_at", conv.created_at)
         conv.transcript = data.get("transcript", [])
@@ -90,7 +88,11 @@ class Conversation:
 class State:
     agent: Agent
     model: Model
+    database: Database
+    store: ConversationStore
     conversations: dict[str, Conversation]
+    pending_logins = oauth.PendingLogins()
+    port: int = 0
     lock: asyncio.Lock  # one turn at a time: the agent and model are shared
 
 
@@ -99,13 +101,12 @@ state = State()
 
 def load_conversations() -> dict[str, Conversation]:
     convs = {}
-    if CONVERSATIONS_DIR.exists():
-        for path in CONVERSATIONS_DIR.glob("*.json"):
-            try:
-                conv = Conversation.load(path)
-                convs[conv.id] = conv
-            except Exception:
-                logger.exception("Could not load conversation %s", path)
+    for row in state.store.load_all():
+        try:
+            conv = Conversation.from_row(row)
+            convs[conv.id] = conv
+        except Exception:
+            logger.exception("Could not load conversation %s", row.get("id"))
     return convs
 
 
@@ -188,7 +189,7 @@ async def get_conversation(request: Request):
 async def delete_conversation(request: Request):
     conv = state.conversations.pop(request.path_params["conv_id"], None)
     if conv is not None:
-        conv.path.unlink(missing_ok=True)
+        state.store.delete(conv.id)
     return JSONResponse({"ok": True})
 
 
@@ -269,6 +270,87 @@ async def send_message(request: Request):
 
 
 # --------------------------------------------------------------------------- #
+# Email accounts
+# --------------------------------------------------------------------------- #
+
+async def email_providers(request: Request):
+    return JSONResponse({k: {"name": v["name"], "help": v["help"], "custom": k == "custom"}
+                         for k, v in PROVIDERS.items() if not v.get("oauth")})
+
+
+async def list_email_accounts(request: Request):
+    return JSONResponse(state.agent.email_accounts.list())
+
+
+async def add_email_account(request: Request):
+    body = await request.json()
+    store = state.agent.email_accounts
+    try:
+        acct = await asyncio.to_thread(
+            store.add, provider=body.get("provider", ""), address=body.get("address", ""),
+            password=body.get("password", ""), label=body.get("label", ""),
+            imap_host=body.get("imap_host", ""), smtp_host=body.get("smtp_host", ""))
+    except (ValueError, KeychainError) as e:
+        return JSONResponse({"error": str(e)}, 400)
+    # Verify the sign-in; keep nothing if it fails.
+    try:
+        await asyncio.to_thread(mail_client.test_connection, acct, body["password"])
+    except Exception as e:
+        await asyncio.to_thread(store.remove, acct["id"])
+        return JSONResponse({"error": str(e)}, 400)
+    return JSONResponse(acct)
+
+
+def _oauth_redirect() -> str:
+    return f"http://localhost:{state.port}/oauth/callback"
+
+
+async def start_outlook_oauth(request: Request):
+    body = await request.json() if await request.body() else {}
+    try:
+        url = state.pending_logins.start(_oauth_redirect(), (body.get("label") or "").strip())
+    except oauth.OAuthError as e:
+        return JSONResponse({"error": str(e)}, 400)
+    return JSONResponse({"url": url})
+
+
+def _result_page(ok: bool, message: str) -> Response:
+    from html import escape
+    title = "Outlook connected" if ok else "Sign-in failed"
+    return Response(
+        f"<!doctype html><meta charset=utf-8><title>{title}</title>"
+        f"<body style='font:16px system-ui;max-width:420px;margin:15vh auto;text-align:center'>"
+        f"<h2>{title}</h2><p>{escape(message)}</p></body>", media_type="text/html")
+
+
+async def outlook_oauth_callback(request: Request):
+    """Browser redirect target. No bearer token here (a browser navigation can't send one);
+    the single-use `state` value is what ties it to a sign-in this app started."""
+    q = request.query_params
+    pending = state.pending_logins.take(q.get("state", ""))
+    if pending is None:
+        return _result_page(False, "This sign-in link is unknown or expired. Start again from the app.")
+    if "error" in q:
+        return _result_page(False, q.get("error_description", q["error"]).splitlines()[0])
+    try:
+        t = await asyncio.to_thread(oauth.exchange_code, q.get("code", ""), pending)
+        await asyncio.to_thread(
+            state.agent.email_accounts.add_oauth, address=t["address"],
+            refresh_token=t["refresh_token"], label=pending["label"])
+    except (oauth.OAuthError, ValueError, KeychainError) as e:
+        return _result_page(False, str(e))
+    except Exception as e:
+        logger.exception("Outlook OAuth failed")
+        return _result_page(False, f"{type(e).__name__}: {e}")
+    return _result_page(True, f"{t['address']} is connected. You can close this tab and return to the app.")
+
+
+async def delete_email_account(request: Request):
+    await asyncio.to_thread(state.agent.email_accounts.remove, request.path_params["account_id"])
+    return JSONResponse({"ok": True})
+
+
+# --------------------------------------------------------------------------- #
 # App
 # --------------------------------------------------------------------------- #
 
@@ -276,6 +358,7 @@ def build_app(args, token: str) -> Starlette:
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
+        state.port = args.port
         async with MCPManager(servers=create_servers()) as mcp:
             state.model = Model(
                 args.model,
@@ -285,7 +368,13 @@ def build_app(args, token: str) -> Starlette:
                 think=False,
                 provider=args.provider,
             )
-            state.agent = Agent(model=state.model, max_tool_limit=MAX_TOOL_LIMIT, MCPManager=mcp)
+            state.database = Database()
+            state.database.init()
+            state.store = ConversationStore(state.database)
+            state.agent = Agent(
+                model=state.model, max_tool_limit=MAX_TOOL_LIMIT, MCPManager=mcp,
+                database=state.database,
+            )
             await state.agent.register_mcp_tools()
             state.conversations = load_conversations()
             state.lock = asyncio.Lock()
@@ -299,6 +388,12 @@ def build_app(args, token: str) -> Starlette:
         Route("/", index),
         Route("/api/health", health),
         Route("/api/info", info),
+        Route("/api/email/providers", email_providers),
+        Route("/api/email/accounts", list_email_accounts, methods=["GET"]),
+        Route("/api/email/accounts", add_email_account, methods=["POST"]),
+        Route("/api/email/oauth/outlook", start_outlook_oauth, methods=["POST"]),
+        Route("/oauth/callback", outlook_oauth_callback),
+        Route("/api/email/accounts/{account_id}", delete_email_account, methods=["DELETE"]),
         Route("/api/conversations", list_conversations, methods=["GET"]),
         Route("/api/conversations", create_conversation, methods=["POST"]),
         Route("/api/conversations/{conv_id}", get_conversation, methods=["GET"]),
