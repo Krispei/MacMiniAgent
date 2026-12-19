@@ -1,0 +1,8 @@
+{
+  "name": "macmini-agent-ms365",
+  "private": true,
+  "description": "Pinned Microsoft 365 MCP server (Outlook mail) for MacMiniAgent",
+  "dependencies": {
+    "@softeria/ms-365-mcp-server": "0.206.2"
+  }
+}

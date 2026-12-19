@@ -23,7 +23,8 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from starlette.routing import Route
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from db import Database
@@ -34,6 +35,8 @@ from MCP.MCP_manager import MCPManager
 from memory.conversations import ConversationStore
 from memory.working import WorkingMemory
 from model import Model
+from prompts import system_prompt
+from tools.calendar_tools import CalendarError, CalendarStore
 
 load_dotenv()
 
@@ -44,9 +47,7 @@ WORKING_MEMORY_SIZE = 50  # same as Agent's default
 MAX_TOOL_LIMIT = 10       # same as main.py
 
 
-# --------------------------------------------------------------------------- #
-# Conversations
-# --------------------------------------------------------------------------- #
+# MARK: Conversations
 
 class Conversation:
     def __init__(self, id: str, title: str = "New chat", created_at: float | None = None):
@@ -104,9 +105,7 @@ def load_conversations() -> dict[str, Conversation]:
     return convs
 
 
-# --------------------------------------------------------------------------- #
-# Security: localhost only, per-launch token
-# --------------------------------------------------------------------------- #
+# MARK: Security localhost only, per-launch token
 
 class LocalOnlyMiddleware:
     """Rejects requests whose Host isn't loopback (blocks DNS rebinding) and API
@@ -135,10 +134,7 @@ class LocalOnlyMiddleware:
 
         await self.app(scope, receive, send)
 
-
-# --------------------------------------------------------------------------- #
-# Routes
-# --------------------------------------------------------------------------- #
+# MARK: Routes
 
 async def index(request: Request):
     return FileResponse(UI_FILE, headers={"Cache-Control": "no-store"})
@@ -154,7 +150,67 @@ async def info(request: Request):
         "model": state.model.model_name,
         "provider": state.model.provider,
         "tools": tools,
+        "context_window": await state.model.context_window(),
     })
+
+
+# ---------- Calendar (the Mac's calendar store, through native/agentcal) ----------
+
+async def calendar_call(command: str, args: dict | None = None, timeout: float = 20) -> Response:
+    if not CalendarStore.available():
+        return JSONResponse({"error": "Calendars need macOS with the Swift compiler.", "access": "unavailable"}, 501)
+    try:
+        return JSONResponse(await state.calendar.call(command, args, timeout))
+    except CalendarError as e:
+        code = 403 if e.access else 400
+        return JSONResponse({"error": str(e), "access": e.access}, code)
+
+
+async def calendar_access(request: Request):
+    """GET: current permission. POST: ask macOS (shows its prompt the first time)."""
+    if request.method == "POST":
+        return await calendar_call("request", timeout=300)
+    return await calendar_call("access")
+
+
+async def calendar_calendars(request: Request):
+    return await calendar_call("calendars")
+
+
+async def calendar_default(request: Request):
+    """PUT {"id": calendar id}: where new events go, for the app and the agent."""
+    body = await request.json()
+    try:
+        cals = (await state.calendar.call("calendars"))["calendars"]
+    except CalendarError as e:
+        return JSONResponse({"error": str(e), "access": e.access}, 403 if e.access else 400)
+    if not any(c["id"] == body.get("id") and c["writable"] for c in cals):
+        return JSONResponse({"error": "That calendar doesn't exist or is read-only."}, 400)
+    state.calendar.set_default_calendar(body["id"])
+    return JSONResponse({"default": body["id"]})
+
+
+async def calendar_open_accounts(request: Request):
+    try:
+        await CalendarStore.open_accounts_settings()
+    except CalendarError as e:
+        return JSONResponse({"error": str(e)}, 500)
+    return JSONResponse({"ok": True})
+
+
+async def calendar_events(request: Request):
+    if request.method == "GET":
+        q = request.query_params
+        args = {"from": q.get("from", ""), "to": q.get("to", "")}
+        if q.get("calendars"):
+            args["calendars"] = q["calendars"].split(",")
+        return await calendar_call("events", args)
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return JSONResponse({"error": "Body must be JSON."}, 400)
+    command = {"POST": "create", "PATCH": "update", "DELETE": "delete"}[request.method]
+    return await calendar_call(command, body)
 
 
 async def list_conversations(request: Request):
@@ -178,6 +234,80 @@ async def get_conversation(request: Request):
     if conv is None:
         return JSONResponse({"error": "not found"}, 404)
     return JSONResponse({**conv.summary(), "transcript": conv.transcript})
+
+
+async def get_context(request: Request):
+    """What the model sees for this conversation: the system prompt, then each
+    working-memory entry (a single message or a task chain, possibly compacted),
+    then the task in progress. Read-only."""
+    conv = get_conv(request)
+    if conv is None:
+        return JSONResponse({"error": "not found"}, 404)
+    mem = conv.memory
+    entries = [
+        {
+            "task": item["task"],
+            "compacted": item["compacted"],
+            "messages": item["message"] if item["task"] else [item["message"]],
+        }
+        for item in mem.history
+    ]
+    body = {
+        "system": system_prompt(),
+        "max_entries": mem.max_messages,
+        "compactable": mem.compactable_count(),
+        "history": entries,
+        "current_task": mem.current_task,
+    }
+    # Messages are plain dicts, but stringify anything that isn't JSON (e.g. SDK objects).
+    return Response(json.dumps(body, default=str), media_type="application/json")
+
+
+async def context_tokens(conv: "Conversation") -> int | None:
+    """Prompt size the next request would have: system prompt, working memory and
+    tool schemas, counted by the model server. None if it can't count."""
+    messages = [{"role": "system", "content": system_prompt()}, *conv.memory.get_context()]
+    try:
+        return await state.model.count_tokens(messages, tools=state.agent.registry.get_schema())
+    except Exception as e:
+        logger.warning("Could not count context tokens: %s", e)
+        return None
+
+
+async def compact_conversation(request: Request):
+    """Summarizes this conversation's finished tool-using tasks and reports the
+    token count before and after. The result is also kept in the transcript."""
+    conv = get_conv(request)
+    if conv is None:
+        return JSONResponse({"error": "not found"}, 404)
+    if state.lock.locked():
+        return JSONResponse({"error": "The agent is busy with another message."}, 409)
+    async with state.lock:
+        if conv.memory.compactable_count() == 0:
+            return JSONResponse({"error": "Nothing to compact yet."}, 400)
+        conv.memory.model = state.model
+        saved_think = state.model.think
+        state.model.think = False  # summaries don't need reasoning; keeps it fast
+        before = await context_tokens(conv)
+        messages_before = len(conv.memory.get_context())
+        try:
+            stats = await conv.memory.compact()
+        except Exception as e:
+            logger.exception("Compaction failed")
+            return JSONResponse({"error": f"{type(e).__name__}: {e}"}, 500)
+        finally:
+            state.model.think = saved_think
+        after = await context_tokens(conv)
+        item = {
+            "role": "compaction", "before": before, "after": after,
+            "messages_before": messages_before,
+            "messages_after": len(conv.memory.get_context()),
+            **stats,
+        }
+        conv.transcript.append(item)
+        conv.updated_at = time.time()
+        conv.save()
+        return JSONResponse(item)
 
 
 async def delete_conversation(request: Request):
@@ -262,10 +392,7 @@ async def send_message(request: Request):
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
 
-
-# --------------------------------------------------------------------------- #
-# App
-# --------------------------------------------------------------------------- #
+# MARK: APP
 
 def build_app(args, token: str) -> Starlette:
 
@@ -288,6 +415,16 @@ def build_app(args, token: str) -> Starlette:
                 database=state.database,
             )
             await state.agent.register_mcp_tools()
+            state.calendar = CalendarStore()
+            if CalendarStore.available():
+                # Build the helper now (first run or after main.swift changed) so the
+                # Calendar view doesn't wait for the compiler.
+                async def build_calendar():
+                    try:
+                        await state.calendar.ensure_built()
+                    except CalendarError as e:
+                        logger.warning("calendar helper: %s", e)
+                asyncio.create_task(build_calendar())
             state.conversations = load_conversations()
             state.lock = asyncio.Lock()
             logger.info("UI server ready on port %d", args.port)
@@ -298,6 +435,8 @@ def build_app(args, token: str) -> Starlette:
 
     routes = [
         Route("/", index),
+        # Third-party files the page loads (KaTeX), served locally so math renders offline.
+        Mount("/vendor", StaticFiles(directory=REPO_ROOT / "ui" / "vendor"), name="vendor"),
         Route("/api/health", health),
         Route("/api/info", info),
         Route("/api/conversations", list_conversations, methods=["GET"]),
@@ -305,6 +444,13 @@ def build_app(args, token: str) -> Starlette:
         Route("/api/conversations/{conv_id}", get_conversation, methods=["GET"]),
         Route("/api/conversations/{conv_id}", delete_conversation, methods=["DELETE"]),
         Route("/api/conversations/{conv_id}/messages", send_message, methods=["POST"]),
+        Route("/api/conversations/{conv_id}/context", get_context, methods=["GET"]),
+        Route("/api/conversations/{conv_id}/compact", compact_conversation, methods=["POST"]),
+        Route("/api/calendar/access", calendar_access, methods=["GET", "POST"]),
+        Route("/api/calendar/calendars", calendar_calendars, methods=["GET"]),
+        Route("/api/calendar/default", calendar_default, methods=["PUT"]),
+        Route("/api/calendar/accounts/open", calendar_open_accounts, methods=["POST"]),
+        Route("/api/calendar/events", calendar_events, methods=["GET", "POST", "PATCH", "DELETE"]),
     ]
 
     return Starlette(
