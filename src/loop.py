@@ -13,7 +13,7 @@ from tools.filesystem_tools import FilesystemTools
 
 from filesystem.filesystem import FileSystem
 from mail.accounts import AccountStore
-from tools.email_tools import EmailTools
+from tools.mailbox_tools import MailboxTools
 
 from logger import logger
 from prompts import SYSTEM_PROMPT
@@ -42,10 +42,10 @@ class Agent:
         self.registry.register_native(func=filesystem_tools.edit_file)
         
         self.email_accounts = AccountStore(database)
-        email_tools = EmailTools(self.email_accounts)
-        self.registry.register_native(func=email_tools.search_email)
-        self.registry.register_native(func=email_tools.read_email)
-        self.registry.register_native(func=email_tools.send_email)
+        mailbox_tools = MailboxTools(self.email_accounts)
+        self.registry.register_native(func=mailbox_tools.search_mailbox)
+        self.registry.register_native(func=mailbox_tools.read_mailbox)
+        self.registry.register_native(func=mailbox_tools.send_mailbox)
 
         self.max_tool_limit = max_tool_limit
 
