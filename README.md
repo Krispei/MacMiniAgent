@@ -4,10 +4,11 @@
 
 Open **✉ Email accounts** in the app to connect mailboxes. Passwords and refresh tokens are kept in the macOS Keychain.
 
-### Outlook sign-in (OAuth)
+### Outlook and Gmail sign-in (OAuth)
 
-1. In the Azure portal, **App registrations → New registration**. Supported account types: *Personal Microsoft accounts and work/school accounts* (or personal only).
-2. **Authentication → Add a platform → Mobile and desktop applications**, add the redirect URI `http://localhost`, and enable **Allow public client flows**.
-3. **API permissions → Add → APIs my organization uses → Office 365 Exchange Online → Delegated**: `IMAP.AccessAsUser.All`, `SMTP.Send` (plus Microsoft Graph `offline_access`, `openid`, `email`).
-4. Put the Application (client) ID in `.env`: `OUTLOOK_CLIENT_ID=...` (optionally `OUTLOOK_TENANT`, default `common`), then restart the server.
-5. Click **Sign in with Microsoft (Outlook)**; your browser opens Microsoft's consent page.
+Click **Sign in with Microsoft** or **Sign in with Google**. The first time, the dialog walks you through a one-time app registration (with a link to the developer console) and asks for the client ID (and, for Google, the client secret). They're stored in your Keychain; the ⚙ button next to each provider changes them later. After that, adding an account is one click and a consent page in your browser.
+
+Microsoft: register an app that allows personal + work accounts, add a "Mobile and desktop" redirect `http://localhost` with public client flows enabled, and grant `IMAP.AccessAsUser.All` and `SMTP.Send` (Office 365 Exchange Online) plus `offline_access`, `openid`, `email`.
+Google: enable the Gmail API, publish the consent screen (Testing status expires sign-ins after 7 days), and create a **Desktop app** OAuth client.
+
+`OUTLOOK_CLIENT_ID`, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `.env` still work as a fallback.

@@ -435,25 +435,49 @@ def _oauth_redirect() -> str:
     return f"http://localhost:{state.port}/oauth/callback"
 
 
-async def start_outlook_oauth(request: Request):
+def _kind(request: Request) -> str:
+    kind = request.path_params["kind"]
+    if kind not in oauth.KINDS:
+        raise KeyError(kind)
+    return kind
+
+
+async def oauth_status(request: Request):
+    return JSONResponse({"redirect": _oauth_redirect(),
+                         "providers": await asyncio.to_thread(state.agent.email_accounts.clients.status)})
+
+
+async def save_oauth_client(request: Request):
+    body = await request.json()
+    try:
+        await asyncio.to_thread(state.agent.email_accounts.clients.set, _kind(request),
+                                body.get("client_id", ""), body.get("client_secret", ""))
+    except (oauth.OAuthError, KeychainError, KeyError) as e:
+        return JSONResponse({"error": str(e)}, 400)
+    return JSONResponse({"ok": True})
+
+
+async def start_oauth(request: Request):
     body = await request.json() if await request.body() else {}
     try:
-        url = state.pending_logins.start(_oauth_redirect(), (body.get("label") or "").strip())
-    except oauth.OAuthError as e:
+        kind = _kind(request)
+        client = await asyncio.to_thread(state.agent.email_accounts.clients.require, kind)
+        url = state.pending_logins.start(kind, client, _oauth_redirect(), (body.get("label") or "").strip())
+    except (oauth.OAuthError, KeyError) as e:
         return JSONResponse({"error": str(e)}, 400)
     return JSONResponse({"url": url})
 
 
 def _result_page(ok: bool, message: str) -> Response:
     from html import escape
-    title = "Outlook connected" if ok else "Sign-in failed"
+    title = "Account connected" if ok else "Sign-in failed"
     return Response(
         f"<!doctype html><meta charset=utf-8><title>{title}</title>"
         f"<body style='font:16px system-ui;max-width:420px;margin:15vh auto;text-align:center'>"
         f"<h2>{title}</h2><p>{escape(message)}</p></body>", media_type="text/html")
 
 
-async def outlook_oauth_callback(request: Request):
+async def oauth_callback(request: Request):
     """Browser redirect target. No bearer token here (a browser navigation can't send one);
     the single-use `state` value is what ties it to a sign-in this app started."""
     q = request.query_params
@@ -462,15 +486,16 @@ async def outlook_oauth_callback(request: Request):
         return _result_page(False, "This sign-in link is unknown or expired. Start again from the app.")
     if "error" in q:
         return _result_page(False, q.get("error_description", q["error"]).splitlines()[0])
+    kind, store = pending["kind"], state.agent.email_accounts
     try:
-        t = await asyncio.to_thread(oauth.exchange_code, q.get("code", ""), pending)
-        await asyncio.to_thread(
-            state.agent.email_accounts.add_oauth, address=t["address"],
-            refresh_token=t["refresh_token"], label=pending["label"])
+        client = await asyncio.to_thread(store.clients.require, kind)
+        t = await asyncio.to_thread(oauth.exchange_code, kind, client, q.get("code", ""), pending)
+        await asyncio.to_thread(store.add_oauth, kind=kind, address=t["address"],
+                                refresh_token=t["refresh_token"], label=pending["label"])
     except (oauth.OAuthError, ValueError, KeychainError) as e:
         return _result_page(False, str(e))
     except Exception as e:
-        logger.exception("Outlook OAuth failed")
+        logger.exception("OAuth sign-in failed")
         return _result_page(False, f"{type(e).__name__}: {e}")
     return _result_page(True, f"{t['address']} is connected. You can close this tab and return to the app.")
 
@@ -531,8 +556,10 @@ def build_app(args, token: str) -> Starlette:
         Route("/api/email/providers", email_providers),
         Route("/api/email/accounts", list_email_accounts, methods=["GET"]),
         Route("/api/email/accounts", add_email_account, methods=["POST"]),
-        Route("/api/email/oauth/outlook", start_outlook_oauth, methods=["POST"]),
-        Route("/oauth/callback", outlook_oauth_callback),
+        Route("/api/email/oauth", oauth_status),
+        Route("/api/email/oauth/{kind}/client", save_oauth_client, methods=["PUT"]),
+        Route("/api/email/oauth/{kind}/start", start_oauth, methods=["POST"]),
+        Route("/oauth/callback", oauth_callback),
         Route("/api/email/accounts/{account_id}", delete_email_account, methods=["DELETE"]),
         Route("/api/conversations", list_conversations, methods=["GET"]),
         Route("/api/conversations", create_conversation, methods=["POST"]),

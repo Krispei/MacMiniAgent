@@ -696,6 +696,14 @@
   #email-form .err { color: var(--del); font-size: 13px; white-space: pre-wrap; }
   #email-form button { border: 0; border-radius: 10px; padding: 9px 14px; background: var(--accent); color: #fff; font: inherit; font-weight: 500; cursor: pointer; }
   #email-form button.ms { background: var(--surface); color: var(--text); }
+  #email-form .sso-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+  #email-form button.gear { background: var(--surface); color: var(--muted); padding: 9px 12px; }
+  #email-form button.sso { background: var(--surface); color: var(--text); }
+  #oauth-setup { display: grid; gap: 8px; padding: 12px; border-radius: 12px; background: var(--surface); }
+  #oauth-setup[hidden] { display: none; }
+  #oauth-setup ol { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); }
+  #oauth-setup a { font-size: 13px; color: var(--accent-text); }
+  #oauth-setup input { background: var(--bg); }
   #email-form button:disabled { opacity: .5; cursor: default; }
 </style>
 <link rel="stylesheet" href="/vendor/katex/katex.min.css">
@@ -774,7 +782,16 @@
   <div class="dlg-body">
     <div id="acct-list"></div>
     <form id="email-form" autocomplete="off">
-      <button type="button" id="ms-signin" class="ms">Sign in with Microsoft (Outlook)</button>
+      <div class="sso-row"><button type="button" class="sso" data-kind="microsoft">Sign in with Microsoft</button><button type="button" class="gear" data-gear="microsoft" title="Microsoft client ID" aria-label="Microsoft client ID settings">⚙</button></div>
+      <div class="sso-row"><button type="button" class="sso" data-kind="google">Sign in with Google</button><button type="button" class="gear" data-gear="google" title="Google client ID" aria-label="Google client ID settings">⚙</button></div>
+      <div id="oauth-setup" hidden>
+        <h4 id="os-title"></h4>
+        <ol id="os-steps"></ol>
+        <a id="os-link" target="_blank" rel="noopener">Open the developer console ↗</a>
+        <input id="os-id" placeholder="Client ID" autocomplete="off">
+        <input id="os-secret" type="password" placeholder="Client secret" autocomplete="off" hidden>
+        <div class="row"><button type="button" id="os-save">Save &amp; sign in</button><button type="button" id="os-cancel" class="ms">Cancel</button></div>
+      </div>
       <div class="err" id="ms-err"></div>
       <h4>Or add with an app password</h4>
       <select id="ef-provider"></select>
@@ -4092,12 +4109,26 @@ $("#open-email").onclick = async () => {
     await loadAccounts();
   } catch (e) { $("#ef-err").textContent = e.message; }
 };
-$("#ms-signin").onclick = async () => {
-  const err = $("#ms-err"), btn = $("#ms-signin");
-  err.textContent = "";
+let oauthInfo = null, setupKind = null;
+const ssoBtn = (k) => $(`.sso[data-kind="${k}"]`);
+const oauthErr = (e) => { try { $("#ms-err").textContent = JSON.parse(e.message).error; } catch { $("#ms-err").textContent = e.message; } };
+async function loadOAuth() { oauthInfo = await getJSON("/api/email/oauth"); }
+function showSetup(kind) {
+  const p = oauthInfo.providers[kind];
+  setupKind = kind;
+  $("#os-title").textContent = `Set up ${p.name} sign-in (one time)`;
+  $("#os-steps").innerHTML = p.steps.map((t) => `<li>${esc(t)}</li>`).join("");
+  $("#os-link").href = p.portal;
+  $("#os-id").value = ""; $("#os-secret").value = "";
+  $("#os-secret").hidden = !p.needs_secret;
+  $("#oauth-setup").hidden = false;
+  $("#os-id").focus();
+}
+async function startSignIn(kind) {
+  const btn = ssoBtn(kind), label = btn.textContent;
   try {
     const before = (await getJSON("/api/email/accounts")).length;
-    const { url } = await getJSON("/api/email/oauth/outlook", { method: "POST", body: JSON.stringify({ label: $("#ef-label").value }) });
+    const { url } = await getJSON(`/api/email/oauth/${kind}/start`, { method: "POST", body: JSON.stringify({ label: $("#ef-label").value }) });
     window.open(url, "_blank");
     btn.disabled = true; btn.textContent = "Waiting for sign-in in your browser…";
     for (let i = 0; i < 150; i++) {  // up to ~5 min
@@ -4105,9 +4136,30 @@ $("#ms-signin").onclick = async () => {
       if ((await getJSON("/api/email/accounts")).length > before) break;
     }
     await loadAccounts();
-  } catch (e) {
-    try { err.textContent = JSON.parse(e.message).error; } catch { err.textContent = e.message; }
-  } finally { btn.disabled = false; btn.textContent = "Sign in with Microsoft (Outlook)"; }
+  } catch (e) { oauthErr(e); }
+  finally { btn.disabled = false; btn.textContent = label; }
+}
+for (const b of document.querySelectorAll(".sso")) b.onclick = async () => {
+  $("#ms-err").textContent = ""; $("#oauth-setup").hidden = true;
+  try {
+    if (!oauthInfo) await loadOAuth();
+    if (oauthInfo.providers[b.dataset.kind].configured) await startSignIn(b.dataset.kind);
+    else showSetup(b.dataset.kind);
+  } catch (e) { oauthErr(e); }
+};
+for (const g of document.querySelectorAll(".gear")) g.onclick = async () => {
+  $("#ms-err").textContent = "";
+  try { if (!oauthInfo) await loadOAuth(); showSetup(g.dataset.gear); } catch (e) { oauthErr(e); }
+};
+$("#os-cancel").onclick = () => { $("#oauth-setup").hidden = true; };
+$("#os-save").onclick = async () => {
+  const kind = setupKind;
+  try {
+    await api(`/api/email/oauth/${kind}/client`, { method: "PUT", body: JSON.stringify({ client_id: $("#os-id").value, client_secret: $("#os-secret").value }) });
+    await loadOAuth();
+    $("#oauth-setup").hidden = true;
+    await startSignIn(kind);
+  } catch (e) { oauthErr(e); }
 };
 $("#email-close").onclick = () => emailDlg.close();
 $("#email-form").onsubmit = async (e) => {
