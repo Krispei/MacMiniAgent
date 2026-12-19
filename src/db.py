@@ -25,7 +25,7 @@ DEFAULT_DB_PATH = REPO_ROOT / "src" / "data" / "agent.db"
 MEMORY = ":memory:"
 BUSY_TIMEOUT_MS = 5000
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -53,10 +53,40 @@ CREATE TABLE IF NOT EXISTS semantic_memories (
     created_at  TEXT NOT NULL,     -- ISO 8601, as today
     updated_at  TEXT NOT NULL
 );
+
+-- Email accounts. Passwords live in the macOS Keychain, never here.
+CREATE TABLE IF NOT EXISTS email_accounts (
+    id         TEXT PRIMARY KEY,
+    label      TEXT NOT NULL UNIQUE,
+    address    TEXT NOT NULL UNIQUE,
+    provider   TEXT NOT NULL,
+    username   TEXT NOT NULL,
+    imap_host  TEXT NOT NULL,
+    imap_port  INTEGER NOT NULL,
+    smtp_host  TEXT NOT NULL,
+    smtp_port  INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+"""
+
+EMAIL_ACCOUNTS = """
+-- Email accounts. Passwords live in the macOS Keychain, never here.
+CREATE TABLE IF NOT EXISTS email_accounts (
+    id         TEXT PRIMARY KEY,
+    label      TEXT NOT NULL UNIQUE,
+    address    TEXT NOT NULL UNIQUE,
+    provider   TEXT NOT NULL,
+    username   TEXT NOT NULL,
+    imap_host  TEXT NOT NULL,
+    imap_port  INTEGER NOT NULL,
+    smtp_host  TEXT NOT NULL,
+    smtp_port  INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
 """
 
 # {from_version: sql that upgrades to from_version + 1}
-MIGRATIONS: dict[int, str] = {}
+MIGRATIONS: dict[int, str] = {1: EMAIL_ACCOUNTS}
 
 
 class Database:

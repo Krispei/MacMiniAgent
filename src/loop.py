@@ -17,6 +17,8 @@ from tools.shell_tools import ShellTools
 from tools.calendar_tools import CalendarStore, CalendarTools
 
 from filesystem.filesystem import FileSystem
+from mail.accounts import AccountStore
+from tools.mailbox_tools import MailboxTools
 
 from logger import logger
 from prompts import system_prompt
@@ -65,6 +67,12 @@ class Agent:
         else:
             logger.warning("calendar tools not registered: needs macOS with swiftc")
         
+        self.email_accounts = AccountStore(database)
+        mailbox_tools = MailboxTools(self.email_accounts)
+        self.registry.register_native(func=mailbox_tools.search_mailbox)
+        self.registry.register_native(func=mailbox_tools.read_mailbox)
+        self.registry.register_native(func=mailbox_tools.send_mailbox)
+
         self.max_tool_limit = max_tool_limit
 
         self.system_tokens = None  # counted once, on the first request

@@ -676,6 +676,27 @@
     .cal-pane, .cal-pop, .cal-pop > *, .cal-dd, .cal-ev, .cal-bar { animation: none !important; transition: none !important; }
   }
   .people span { width: 26px; height: 26px; border-radius: 50%; margin-right: -6px; box-shadow: 0 0 0 2px var(--card); display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 600; }
+  /* Email manager */
+  #email-dlg { border: 0; border-radius: 16px; background: var(--bg); color: var(--text); width: min(520px, 92vw); padding: 0; box-shadow: var(--card-shadow), 0 20px 60px rgba(0,0,0,.25); }
+  #email-dlg::backdrop { background: rgba(0,0,0,.35); }
+  .dlg-head { display: flex; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--line); font-weight: 600; }
+  .dlg-head button { margin-left: auto; border: 0; background: none; font-size: 20px; color: var(--muted); cursor: pointer; }
+  .dlg-body { padding: 16px 20px 20px; max-height: 70vh; overflow-y: auto; }
+  .acct { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--surface); margin-bottom: 8px; }
+  .acct .who { flex: 1; min-width: 0; }
+  .acct .who b { display: block; }
+  .acct .who span { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+  .acct button { border: 1px solid var(--line); background: none; border-radius: 8px; padding: 3px 10px; color: var(--muted); cursor: pointer; font: inherit; }
+  .acct button:hover { color: var(--del); border-color: var(--del); }
+  #email-form { display: grid; gap: 8px; margin-top: 14px; }
+  #email-form h4 { margin: 6px 0 0; font-size: 13px; color: var(--muted); font-weight: 500; }
+  #email-form input, #email-form select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; width: 100%; }
+  #email-form .hint-text { font-size: 12px; color: var(--muted); }
+  #email-form .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  #email-form .err { color: var(--del); font-size: 13px; white-space: pre-wrap; }
+  #email-form button { border: 0; border-radius: 10px; padding: 9px 14px; background: var(--accent); color: #fff; font: inherit; font-weight: 500; cursor: pointer; }
+  #email-form button.ms { background: var(--surface); color: var(--text); }
+  #email-form button:disabled { opacity: .5; cursor: default; }
 </style>
 <link rel="stylesheet" href="/vendor/katex/katex.min.css">
 <script src="/vendor/katex/katex.min.js"></script>
@@ -694,6 +715,7 @@
   <button class="nav-item" data-view="home"></button>
   <button class="nav-item" data-view="tasks"></button>
   <button class="nav-item" data-view="calendar"></button>
+  <button class="nav-item" id="open-email"></button>
   <div id="conv-list"></div>
   <div class="side-foot"><span class="dot" id="status-dot"></span><span id="status-text">Connecting…</span></div>
 </nav>
@@ -746,6 +768,30 @@
   <section class="view page-scroll" id="v-report" hidden></section>
   <section class="view" id="v-calendar" hidden></section>
 </div>
+
+<dialog id="email-dlg">
+  <div class="dlg-head">Email accounts <button id="email-close" aria-label="Close">×</button></div>
+  <div class="dlg-body">
+    <div id="acct-list"></div>
+    <form id="email-form" autocomplete="off">
+      <button type="button" id="ms-signin" class="ms">Sign in with Microsoft (Outlook)</button>
+      <div class="err" id="ms-err"></div>
+      <h4>Or add with an app password</h4>
+      <select id="ef-provider"></select>
+      <input id="ef-address" type="email" placeholder="Email address" required>
+      <input id="ef-password" type="password" placeholder="App password" required>
+      <input id="ef-label" placeholder="Label (optional, e.g. Work)">
+      <div class="row" id="ef-custom" hidden>
+        <input id="ef-imap" placeholder="IMAP host">
+        <input id="ef-smtp" placeholder="SMTP host">
+      </div>
+      <div class="hint-text" id="ef-help"></div>
+      <div class="hint-text">Passwords are stored in your macOS Keychain, not in the agent's database.</div>
+      <div class="err" id="ef-err"></div>
+      <button id="ef-submit" type="submit">Sign in &amp; add</button>
+    </form>
+  </div>
+</dialog>
 
 <script>
 // ---------- Setup ----------
@@ -1113,6 +1159,7 @@ function renderStatic() {
   $('[data-view="home"]').innerHTML = `${ic("home", 17)}Home`;
   $('[data-view="tasks"]').innerHTML = `${ic("repeat", 17)}<span style="flex:1">Recurring tasks</span><span class="count num" id="task-count"></span>`;
   $('[data-view="calendar"]').innerHTML = `${ic("calendar", 17)}Calendar`;
+  $("#open-email").innerHTML = `${ic("mail", 17)}<span style="flex:1">Email accounts</span><span class="count num" id="email-count"></span>`;
   $("#logs-btn").innerHTML = ic("logs");
   $("#copy-logs").innerHTML = ic("copy", 16);
   $("#close-logs").innerHTML = ic("x", 16, 1.8);
@@ -4006,6 +4053,79 @@ $("#copy-logs").onclick = async () => { await copyText(S.logFilter === "context"
 document.addEventListener("click", (e) => { if (e.target.closest(".is-disabled")) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (S.view === "calendar") renderCalendar(); });
 
+// ---------- Email manager ----------
+function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
+const emailDlg = $("#email-dlg");
+let providers = {};
+async function loadAccounts() {
+  const list = await getJSON("/api/email/accounts");
+  $("#email-count").textContent = list.length ? `(${list.length})` : "";
+  const box = $("#acct-list");
+  box.innerHTML = list.length ? "" : '<div class="hint-text" style="color:var(--muted)">No accounts connected yet.</div>';
+  for (const a of list) {
+    const row = el("div", "acct", `<div class="who"><b>${esc(a.label)}</b><span>${esc(a.address)} · ${esc(a.provider_name)}</span></div>`);
+    const b = el("button", "", "Remove");
+    b.onclick = async () => {
+      if (!confirm(`Remove ${a.address}? The agent will lose access to it.`)) return;
+      await api(`/api/email/accounts/${a.id}`, { method: "DELETE" });
+      loadAccounts();
+    };
+    row.appendChild(b);
+    box.appendChild(row);
+  }
+}
+function syncProvider() {
+  const p = providers[$("#ef-provider").value] || {};
+  $("#ef-help").textContent = p.help || "";
+  $("#ef-custom").hidden = !p.custom;
+}
+$("#ef-provider").onchange = syncProvider;
+$("#open-email").onclick = async () => {
+  emailDlg.showModal();
+  $("#ef-err").textContent = "";
+  try {
+    if (!Object.keys(providers).length) {
+      providers = await getJSON("/api/email/providers");
+      $("#ef-provider").innerHTML = Object.entries(providers).map(([k, v]) => `<option value="${k}">${esc(v.name)}</option>`).join("");
+      syncProvider();
+    }
+    await loadAccounts();
+  } catch (e) { $("#ef-err").textContent = e.message; }
+};
+$("#ms-signin").onclick = async () => {
+  const err = $("#ms-err"), btn = $("#ms-signin");
+  err.textContent = "";
+  try {
+    const before = (await getJSON("/api/email/accounts")).length;
+    const { url } = await getJSON("/api/email/oauth/outlook", { method: "POST", body: JSON.stringify({ label: $("#ef-label").value }) });
+    window.open(url, "_blank");
+    btn.disabled = true; btn.textContent = "Waiting for sign-in in your browser…";
+    for (let i = 0; i < 150; i++) {  // up to ~5 min
+      await new Promise((r) => setTimeout(r, 2000));
+      if ((await getJSON("/api/email/accounts")).length > before) break;
+    }
+    await loadAccounts();
+  } catch (e) {
+    try { err.textContent = JSON.parse(e.message).error; } catch { err.textContent = e.message; }
+  } finally { btn.disabled = false; btn.textContent = "Sign in with Microsoft (Outlook)"; }
+};
+$("#email-close").onclick = () => emailDlg.close();
+$("#email-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const btn = $("#ef-submit"), err = $("#ef-err");
+  btn.disabled = true; btn.textContent = "Signing in…"; err.textContent = "";
+  try {
+    await api("/api/email/accounts", { method: "POST", body: JSON.stringify({
+      provider: $("#ef-provider").value, address: $("#ef-address").value, password: $("#ef-password").value,
+      label: $("#ef-label").value, imap_host: $("#ef-imap").value, smtp_host: $("#ef-smtp").value,
+    }) });
+    e.target.reset(); syncProvider();
+    await loadAccounts();
+  } catch (ex) {
+    try { err.textContent = JSON.parse(ex.message).error; } catch { err.textContent = ex.message; }
+  } finally { btn.disabled = false; btn.textContent = "Sign in & add"; $("#ef-password").value = ""; }
+};
+
 // ---------- Boot ----------
 (async function boot() {
   renderStatic();
@@ -4015,6 +4135,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if
   renderThread(); renderChatChrome();
   try {
     S.info = await getJSON("/api/info");
+    loadAccounts().catch(() => {});
     $("#status-dot").className = "dot ok";
     $("#status-text").textContent = `${S.info.model} · ${S.info.tools.length} tools`;
     $("#status-text").title = S.info.tools.join("\n");
